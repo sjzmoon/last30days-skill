@@ -155,7 +155,10 @@ def _bullet_count(output: str, heading: str) -> int:
             "creator",
             ["Best Takes", "Top Community Comments", "Stats", "Ranked Evidence Clusters", "Source Coverage"],
             6,
-            6,
+            # Every quotable entry the fixture holds (12 comments and the X
+            # and Bluesky posts): the creator budget is the full quote pool,
+            # 40, as the default register's is. exec and dev keep theirs.
+            14,
         ),
     ],
 )
@@ -194,7 +197,11 @@ def test_creator_register_leads_markdown_and_html_with_best_takes():
 
 
 def test_default_register_is_byte_identical_when_omitted(monkeypatch):
-    monkeypatch.setattr(render, "_render_badge", lambda: ["fixed badge", ""])
+    monkeypatch.setattr(
+        render,
+        "_render_badge",
+        lambda topic, range_from, range_to: ["fixed badge", ""],
+    )
     monkeypatch.setattr(render, "_skill_version", lambda: "fixture")
     report = fixture_report()
 
@@ -203,7 +210,23 @@ def test_default_register_is_byte_identical_when_omitted(monkeypatch):
 
     assert implicit == explicit
     assert hashlib.sha256(implicit.encode()).hexdigest() == (
-        "8ca92207d49f09bc08ac4aba60c573cc832a23b1c78ad7cf90a5ca24bfbafe50"
+        # Hash includes #886's linked evidence URLs, #890's Hacker News
+        # comment-rendering changes, the quiet footer (no outcome text, no
+        # ## Source Errors in compact), and the comments pool reading every
+        # floor-clearing cluster, and the canonical boundary's inline-citation
+        # wording (no tool-contract override claim), and HN cluster-evidence
+        # comment lines carrying the comment's own link, and #706's fenced
+        # text footer, and #1082's removal of LAW N framing from model-visible
+        # contract text, then moving presentation commands out of the payload,
+        # and Top Community Comments lines naming the platform dot and subreddit,
+        # and job roles reported on their own Stats line, outside the total,
+        # and the quote pool: up to 40 entries in the quote line's own shape
+        # (platform name, `· count`), posts beside comments, each naming its
+        # cluster or thread, chosen and ordered by position in its item
+        # (top comment, then #2), not by like count, and #1449's Stats top
+        # voices filling @handle slots in engagement order, and Best Takes
+        # reading `excerpt` comments across all sources.
+        "1a8fbbb9ee8070f37569fb2276781f25a22fe40d3d5ad5875812d450e3f3290e"
     )
 
 
@@ -262,7 +285,7 @@ def test_registers_do_not_shape_comparison_output():
 @pytest.mark.parametrize(
     "topic",
     [
-        "alpha/beta",
+        "React/Vue",
         "alpha compared to beta",
         "difference between alpha and beta",
     ],
@@ -273,6 +296,17 @@ def test_registers_use_canonical_comparison_detection(topic):
     assert cli._audience_register_for_run(
         args, {"LAST30DAYS_REGISTER": "board"}, None
     ).name == "default"
+
+
+@pytest.mark.parametrize("topic", ["CI/CD", "alpha/beta", "https://example.com"])
+def test_slash_topics_keep_single_topic_register_selection(topic):
+    args = cli.build_parser().parse_args([topic])
+
+    assert cli._audience_register_for_run(
+        args, {"LAST30DAYS_REGISTER": "creator"}, None
+    ).name == "creator"
+    with pytest.raises(ValueError, match="unknown audience register 'board'"):
+        cli._audience_register_for_run(args, {"LAST30DAYS_REGISTER": "board"}, None)
 
 
 def test_registered_html_excludes_source_failure_diagnostics():

@@ -11,12 +11,15 @@ from lib import render, schema, signals
 def _candidate(
     *,
     source: str = "reddit",
-    title: str = "Post",
+    title: str = "test post",
     url: str = "https://example.com/1",
     local_relevance: float = 0.8,
     top_comments=None,
 ) -> schema.Candidate:
     source_items = []
+    top_comments = (
+        [{"depth": 0, **c} for c in top_comments] if top_comments is not None else None
+    )
     if top_comments is not None:
         source_items.append(
             schema.SourceItem(
@@ -91,28 +94,23 @@ class TestTopCommentsRelevanceGate:
         assert "viral off-topic comment" not in combined
         assert "directly about the topic" in combined
 
-    def test_high_relevance_beats_low_relevance_despite_moderate_vote_lead(self):
-        """On-topic comment (high relevance) should outrank a moderately more-voted off-topic one.
+    def test_order_follows_the_ranking_not_the_vote_count(self):
+        """The pool lists top comments in the order the candidates are ranked.
 
-        Vote normalization: reddit ref = log1p(2000) ≈ 7.6
-        - 200 upvotes: log1p(200)/7.6 ≈ 0.70
-        - 50 upvotes:  log1p(50)/7.6  ≈ 0.52
-
-        Blended scores (60% vote, 40% relevance):
-        - viral_offtopic (200 votes, rel=0.12):  0.6*0.70 + 0.4*0.12 = 0.468
-        - on_topic (50 votes, rel=0.90):         0.6*0.52 + 0.4*0.90 = 0.672
+        Ranking already weighs relevance, so the on-topic thread ranked first
+        leads with 50 upvotes, ahead of a barely related one with 200.
         """
-        viral_offtopic = _candidate(
-            url="https://example.com/viral",
-            local_relevance=0.12,  # just above RELEVANCE_FLOOR
-            top_comments=[{"body": "Viral off-topic comment with moderate vote lead", "score": 200}],
-        )
         ontopic_modest = _candidate(
             url="https://example.com/ontopic",
             local_relevance=0.90,
             top_comments=[{"body": "On-topic comment fewer votes but on-topic", "score": 50}],
         )
-        report = _make_report(viral_offtopic, ontopic_modest)
+        viral_offtopic = _candidate(
+            url="https://example.com/viral",
+            local_relevance=0.12,  # just above RELEVANCE_FLOOR
+            top_comments=[{"body": "Viral off-topic comment with moderate vote lead", "score": 200}],
+        )
+        report = _make_report(ontopic_modest, viral_offtopic)
         lines = render._render_top_comments(report)
         combined = "\n".join(lines)
         assert combined.index("On-topic comment") < combined.index("Viral off-topic")
@@ -142,25 +140,6 @@ class TestTopCommentsRelevanceGate:
         assert "Sparse topic comment" in combined
         assert "Another sparse topic comment" in combined
 
-    def test_maximally_viral_low_relevance_comment_loses_to_on_topic_comment(self):
-        """A clamped 5000-vote comment should still lose to a highly relevant 50-vote one."""
-        viral_low_relevance = _candidate(
-            url="https://example.com/max-viral",
-            local_relevance=0.12,
-            top_comments=[{"body": "Maximally viral but barely related comment", "score": 5000}],
-        )
-        on_topic = _candidate(
-            url="https://example.com/on-topic-boundary",
-            local_relevance=0.90,
-            top_comments=[{"body": "Highly relevant lower voted boundary comment", "score": 50}],
-        )
-        report = _make_report(viral_low_relevance, on_topic)
-
-        lines = render._render_top_comments(report)
-        combined = "\n".join(lines)
-
-        assert combined.index("Highly relevant") < combined.index("Maximally viral")
-
     def test_no_duplicate_comments(self):
         """Same comment body must appear at most once even if two candidates share the text."""
         cand_a = _candidate(
@@ -180,3 +159,56 @@ class TestTopCommentsRelevanceGate:
         lines = render._render_top_comments(report)
         occurrences = sum(1 for line in lines if "Shared comment body" in line)
         assert occurrences == 1
+
+
+def _cluster(index: int, candidate: schema.Candidate, score: float) -> schema.Cluster:
+    return schema.Cluster(
+        cluster_id=f"cluster-{index}",
+        title=candidate.title,
+        candidate_ids=[candidate.candidate_id],
+        representative_ids=[candidate.candidate_id],
+        sources=[candidate.source],
+        score=score,
+        uncertainty=None,
+    )
+
+
+class TestTopCommentsReadAllFloorClearingClusters:
+    """The comments block is a cross-cutting evidence surface: a strong comment
+    on a thread in cluster eleven must render even though only the top eight
+    clusters are shown in ## Ranked Evidence Clusters."""
+
+    def _report(self):
+        candidates = []
+        clusters = []
+        for i in range(12):
+            comments = None
+            if i == 10:  # cluster 11, below the compact cluster_limit of 8
+                comments = [
+                    {"score": 3293, "author": "u/tableleg7", "excerpt": "Vladimir Putin doesn't care about black people"},
+                    {"score": 1151, "author": "u/stereosalvation", "excerpt": "Someone didn't get paid off yet"},
+                    {"score": 400, "author": "u/third", "excerpt": "third comment body here"},
+                ]
+            cand = _candidate(
+                title=f"test thread {i}",
+                url=f"https://www.reddit.com/r/Kanye/comments/t{i}/",
+                local_relevance=0.6,
+                top_comments=comments if comments else [],
+            )
+            cand.final_score = 60.0 - i
+            candidates.append(cand)
+            clusters.append(_cluster(i + 1, cand, cand.final_score))
+        report = _make_report(*candidates)
+        report.clusters = clusters
+        return report
+
+    def test_comment_from_cluster_eleven_renders_in_compact(self):
+        text = render.render_compact(self._report(), cluster_limit=8)
+        assert "## Top Community Comments" in text
+        assert "Vladimir Putin doesn't care about black people" in text
+
+    def test_entity_miss_cluster_member_still_excluded(self):
+        report = self._report()
+        report.ranked_candidates[10].explanation = "fallback-local-score (entity-miss demotion)"
+        text = render.render_compact(report, cluster_limit=8)
+        assert "Vladimir Putin doesn't care" not in text

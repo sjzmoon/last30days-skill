@@ -1,9 +1,10 @@
 """Contract tests for the restored first-run NUX wizard in SKILL.md.
 
-Step 0 has two branches: a **Claude Code Modal Flow** (AskUserQuestion-driven,
-the restored v3.0.0 NUX) and a **Non-Modal Prose Flow** for hosts without modals
-(OpenClaw, Codex, Cursor, Gemini CLI). These tests assert the structural
-guarantees of both branches, plus the cross-cutting copy rules: the hard
+Step 0 has three branches: a **Claude Code Modal Flow** (AskUserQuestion-driven,
+the restored v3.0.0 NUX), a **Non-Modal Prose Flow** for hosts without modals
+(OpenClaw, Codex, Cursor, Gemini CLI), and a **Grok Bot Prose Flow** (the X
+connector lane first, keys written only through the engine, no browser-session
+reads). These tests assert the structural guarantees of the branches, plus the cross-cutting copy rules: the hard
 "Step 0 before Step 1" gate, Digg threaded alongside yt-dlp, the 10,000-free-calls
 credit count, and Threads/Pinterest kept out of the onboarding offers. They read
 SKILL.md as text - the model's runtime contract - matching
@@ -16,10 +17,15 @@ wizard in PR #659 and flattened it before this restoration).
 import unittest
 from pathlib import Path
 
-from lib import setup_wizard
+import pytest
+
+import last30days
+from lib import env, setup_wizard
+from tests.skill_contract import contract_documents, reference_text
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL_MD = ROOT / "skills" / "last30days" / "SKILL.md"
+AGENTS_MD = ROOT / "AGENTS.md"
 
 
 class TestOnboardingContract(unittest.TestCase):
@@ -27,28 +33,159 @@ class TestOnboardingContract(unittest.TestCase):
         self.text = SKILL_MD.read_text(encoding="utf-8")
         # Scope assertions to Step 0 so generic substrings elsewhere in the file
         # do not satisfy ordering/presence checks.
-        start = self.text.index("## Step 0: First-Run Setup Wizard")
-        end = self.text.index("## CRITICAL: Parse User Intent", start)
-        self.step0 = self.text[start:end]
+        self.step0 = reference_text("setup-wizard")
+        self.assertIn("## Step 0: First-Run Setup Wizard", self.step0)
         # Branch slices.
         modal_start = self.step0.index("### Claude Code Modal Flow")
         prose_start = self.step0.index("### Non-Modal Prose Flow")
+        grok_start = self.step0.index("### Grok Bot Prose Flow")
         manual_start = self.step0.index("### Manual Setup Guide")
         self.modal = self.step0[modal_start:prose_start]
-        self.prose = self.step0[prose_start:manual_start]
+        self.prose = self.step0[prose_start:grok_start]
+        self.grok = self.step0[grok_start:manual_start]
         self.manual = self.step0[manual_start:]
 
     # --- Platform split + hard gate ---
 
     def test_platform_split_present(self):
-        """Step 0 routes modal-capable hosts and prose hosts to distinct flows."""
+        """Step 0 routes modal-capable hosts, prose hosts, and Grok Bot to
+        three distinct flows, in that order."""
         self.assertIn("Platform split", self.step0)
         self.assertIn("### Claude Code Modal Flow", self.step0)
         self.assertIn("### Non-Modal Prose Flow", self.step0)
+        self.assertIn("### Grok Bot Prose Flow", self.step0)
+        split = self.step0[self.step0.index("Platform split"):self.step0.index("### Claude Code Modal Flow")]
+        self.assertIn("Grok Bot Prose Flow", split)
+        self.assertEqual(3, len([h for h in ("### Claude Code Modal Flow", "### Non-Modal Prose Flow", "### Grok Bot Prose Flow") if h in self.step0]))
+        self.assertLess(self.step0.index("### Non-Modal Prose Flow"), self.step0.index("### Grok Bot Prose Flow"))
+
+    def test_agents_md_names_three_step0_branches(self):
+        """AGENTS.md's onboarding rule and this contract move together."""
+        agents = AGENTS_MD.read_text(encoding="utf-8")
+        self.assertIn("Step 0 has THREE branches", agents)
+        self.assertNotIn("Step 0 has TWO branches", agents)
+        for name in ("Claude Code Modal Flow", "Non-Modal Prose Flow", "Grok Bot Prose Flow"):
+            self.assertIn(name, agents, name)
+
+    def test_grok_flow_is_prose_and_connector_first(self):
+        """The third branch has no modals, leads with the X connector, and
+        never routes through a browser-session step."""
+        self.assertNotIn("AskUserQuestion", self.grok)
+        self.assertNotIn("cookie", self.grok.lower())
+        self.assertLess(self.grok.index("search_posts_all"), self.grok.index("X_BEARER_TOKEN"))
+        self.assertIn("setup --store-key", self.grok)
+
+    def test_first_run_flows_do_not_invoke_preflight(self):
+        """Status and permission inspection are not a required first-run beat.
+        `--preflight` stays an opt-in inspector; Step 0 must not dump `.env`."""
+        self.assertNotIn("--preflight", self.modal)
+        self.assertNotIn("--preflight", self.prose)
+        self.assertNotIn("--preflight", self.grok)
+        self.assertIn("Do not run it as a required first-run step", self.step0)
+        self.assertIn("Do not print `.env` contents or credential values", self.step0)
+
+    def test_auto_setup_requires_effective_consent_before_skipping_the_prompt(self):
+        gates = (
+            (self.modal, "**If the user picks Auto setup:**", "Otherwise **call AskUserQuestion:**"),
+            (self.prose, "**2. Cookie consent (ask BEFORE reading anything).**", "Otherwise ask. Example:"),
+        )
+        for flow, start, prompt in gates:
+            with self.subTest(prompt=prompt):
+                gate = flow.split(start, 1)[1].split(prompt, 1)[0]
+                self.assertIn("--resolve-browser-consent", gate)
+                self.assertIn("command succeeds and stdout is exactly `granted`", gate)
+                self.assertIn("setup --use-recorded-browser-consent", gate)
+                self.assertNotIn("--allow-browser-cookies", gate)
+                self.assertNotIn("~/.config/last30days/.env", gate)
+
+    def test_first_run_gate_defers_to_step0_credential_sources(self):
+        """The cheap SETUP_COMPLETE grep is not itself a first-run verdict."""
+        start = self.text.index("**FIRST-RUN GATE")
+        gate = self.text[start:].split("\n## ", 1)[0].replace("**", "")
+        self.assertIn("FIRST_RUN_DETECTED", gate)
+        self.assertIn("A missing `.env` alone is not a first run", gate)
+        self.assertIn("That section decides first-run from every credential source", gate)
+
+    def test_root_first_run_gate_routes_to_setup_wizard(self):
+        """The wizard's own Step 0 gate is only read after this root route fires."""
+        start = self.text.index("**FIRST-RUN GATE")
+        gate = self.text[start:].split("\n## ", 1)[0]
+        first_run = next(
+            line for line in gate.splitlines() if line.startswith("- `FIRST_RUN_DETECTED`")
+        )
+        self.assertIn("read the setup-wizard reference through its root gate immediately", first_run)
+        self.assertIn("complete the applicable flow before topic research", first_run)
+        self.assertLess(gate.index("FIRST_RUN_DETECTED"), gate.index("Topic supplied: load the topic runbook"))
+
+    def test_root_consent_rules_hold_without_setup_wizard(self):
+        """Configured runs never load setup-wizard.md, so consent must stay in the root."""
+        start = self.text.index("**Onboarding consent is model-led and host-split.**")
+        consent = self.text[start:].split("\n\n", 1)[0]
+        self.assertIn("Ask before browser-cookie reads, and preserve refusal", consent)
+        self.assertIn("a skip or no answer is never consent", consent)
+        self.assertIn("All three host flows offer the ScrapeCreators signup on first run", consent)
+
+    def test_complete_does_not_treat_setup_stdout_as_source_list(self):
+        self.assertIn(
+            "Setup stdout is what this run installed, not the runtime source list",
+            self.prose,
+        )
+        self.assertIn(
+            "Setup stdout is what this run installed, not the runtime source list",
+            self.grok,
+        )
 
     def test_hard_gate_step0_before_step1(self):
         """The erosion-resistant gate that orphaned the wizard in #659 is restored."""
         self.assertIn("ALWAYS execute Step 0 BEFORE Step 1", self.step0)
+
+    def test_waiting_topic_continues_after_x_decline_or_setup_skip(self):
+        """Declining optional X access must never strand the requested topic."""
+        self.assertIn("RESEARCH CONTINUATION OVERRIDE", self.step0)
+        self.assertIn("declining or skipping X must never stop", self.step0)
+        self.assertIn("research it now (`--no-browser-cookies` if Reddit got a no)", self.modal)
+        self.assertIn("research it now (`--no-browser-cookies` if Reddit got a no)", self.prose)
+        self.assertIn("a skip or no answer is never consent", self.step0)
+
+    def test_waiting_topic_defers_optional_prompts_and_x_retry(self):
+        self.assertIn("skip the ScrapeCreators offer", self.step0)
+        self.assertIn("Do not ask another X question in the same run", self.step0)
+        self.assertIn("Offer ONE retry only when no research topic is waiting", self.modal)
+        self.assertIn("Offer ONE retry only when no research topic is waiting", self.prose)
+
+    def test_deferred_onboarding_resumes_after_the_findings(self):
+        """Deferral is same-run only: SETUP_COMPLETE=true means later runs skip
+        Step 0, so a skip-X-with-topic run must itself resume the ScrapeCreators
+        offer after the findings or the offer is dropped forever."""
+        self.assertIn("RESUME the deferred onboarding in the SAME run", self.step0)
+        self.assertIn(
+            "this run is the only chance to make the offer", self.step0
+        )
+        # Both flows: Skip-for-now, Skip-X modal option, and the prose no-path
+        # all resume the deferred offer in the same run after the findings.
+        self.assertEqual(
+            2,
+            self.modal.count(
+                "then resume Step 4 (and Step 5 if a key is saved) in the same run"
+            ),
+        )
+        self.assertIn("then resume the deferred onboarding in the same run", self.prose)
+        # The resume never turns back into a second X consent ask.
+        self.assertIn("the resume never re-asks X/browser-cookie consent", self.step0)
+        self.assertIn("Do not re-ask cookie consent as part of the resume", self.prose)
+
+    def test_x_handle_resolution_and_plan_follow_active_sources(self):
+        research = reference_text("research-runbook")
+        self.assertIn("If `ACTIVE_SOURCES_LIST` contains `x`", research)
+        self.assertIn("every applicable source from `ACTIVE_SOURCES_LIST`", research)
+        self.assertIn("Preserve X whenever it is active", research)
+
+    def test_post_report_x_note_is_non_blocking(self):
+        synthesis = reference_text("synthesis")
+        for name, text in contract_documents().items():
+            self.assertNotIn("Just-in-time X unlock", text, name)
+        self.assertIn("Optional X omission", synthesis)
+        self.assertIn("finish the useful findings first", synthesis)
 
     # --- Modal flow: the restored NUX, stages in order ---
 
@@ -72,12 +209,18 @@ class TestOnboardingContract(unittest.TestCase):
 
     def test_cookie_consent_names_all_installed_clis(self):
         """The cookie-consent modal must not frame X cookies as instead-of the CLIs,
-        and must name arXiv + Techmeme (not just 'YouTube + Digg') since auto-setup
-        installs all four regardless of the cookie choice."""
+        and must name every installed CLI (not just 'YouTube + Digg') since auto-setup
+        installs all five regardless of the cookie choice."""
         consent = self.modal[self.modal.find("your browser's x.com cookies"):]
         consent = consent[: consent.find("Full Disk Access")]  # bound to the consent modal
-        for cli in ("yt-dlp", "Digg", "arXiv", "Techmeme"):
+        for cli in ("yt-dlp", "Digg", "arXiv", "Techmeme", "News RSS", "Yahoo Finance"):
             self.assertIn(cli, consent, cli)
+        # The question and each option's description name the full list, so no
+        # choice hides an install.
+        full_list = "yt-dlp (YouTube), Digg, arXiv, Techmeme, News RSS, and Yahoo Finance"
+        self.assertIn(f"Auto setup installs the free CLIs either way - {full_list}.", self.modal)
+        self.assertEqual(3, consent.count(full_list))
+        self.assertNotIn("arXiv, and Techmeme", self.step0)
         # The "skip X" option still installs the CLIs (not framed as X-or-CLIs).
         self.assertIn("Skip X - just the CLIs", consent)
 
@@ -88,10 +231,10 @@ class TestOnboardingContract(unittest.TestCase):
 
     def test_modal_cookie_consent_before_setup(self):
         consent = self.modal.find("your browser's x.com cookies")
-        setup = self.modal.find("last30days.py setup")
+        setup = self.modal.find('last30days.py" setup --allow-browser-cookies')
         self.assertGreater(consent, -1, "no cookie-consent modal in modal flow")
-        self.assertGreater(setup, -1, "no setup invocation in modal flow")
-        self.assertLess(consent, setup, "cookie consent must precede setup in modal flow")
+        self.assertGreater(setup, -1, "no setup invocation after a fresh yes")
+        self.assertLess(consent, setup, "consent question must precede the fresh-consent invocation")
 
     def test_topic_picker_skips_when_topic_supplied(self):
         """The picker documents skipping when the user already gave a topic."""
@@ -105,7 +248,7 @@ class TestOnboardingContract(unittest.TestCase):
 
     def test_prose_cookie_consent_before_setup(self):
         consent = self.prose.find("Cookie consent")
-        setup = self.prose.find("last30days.py setup")
+        setup = self.prose.find('last30days.py" setup')
         self.assertGreater(consent, -1, "no cookie-consent step in prose flow")
         self.assertGreater(setup, -1, "no setup invocation in prose flow")
         self.assertLess(consent, setup, "cookie consent must precede setup in prose flow")
@@ -144,8 +287,14 @@ class TestOnboardingContract(unittest.TestCase):
         self.assertIn("Digg", self.modal)
         self.assertIn("Digg", self.prose)
         self.assertIn("Digg", self.manual)
+        # The prose and Grok Bot flows run the same installs, so they name the
+        # same list.
+        self.assertIn("News RSS", self.prose)
+        self.assertIn("News RSS", self.grok)
+        self.assertIn("Yahoo Finance", self.prose)
+        self.assertIn("Yahoo Finance", self.grok)
         # The Auto-setup modal option names every installed CLI, not just two.
-        self.assertIn("yt-dlp (YouTube), Digg, arXiv, Techmeme", self.modal)
+        self.assertIn("yt-dlp (YouTube), Digg, arXiv, Techmeme, News RSS, Yahoo Finance.", self.modal)
 
     # --- Credit count = 10,000, no conflicting numbers in onboarding ---
 
@@ -182,16 +331,23 @@ class TestOnboardingContract(unittest.TestCase):
 
     def test_offer_copy_names_comments_and_auto_enrichment(self):
         """The Step 4 offer states comments are part of the default value and
-        describes the key's real Reddit/YouTube roles (empty-path Reddit
-        search backfill + yt-dlp transcript backstop) — not rate-limit
+        describes the key's real Reddit/YouTube roles (Reddit search backfill
+        below the 5-item floor + yt-dlp transcript backstop), not rate-limit
         escalation or SC Reddit comment enrichment on the free path."""
         before = self._modal_before_step5()
         self.assertIn("comments", before.lower())
         self.assertIn("Reddit", before)
         self.assertIn("YouTube", before)
         self.assertIn("10,000 free calls", before)
-        # Empty-only search backup (not transport/rate-limit escalation).
-        self.assertIn("returns no items", before)
+        # Floor-triggered search backfill with the 0 opt-out (not
+        # transport/rate-limit escalation, and no longer empty-only).
+        self.assertIn("fewer than 5 items", before)
+        self.assertIn("LAST30DAYS_REDDIT_SC_MIN_ITEMS=0", before)
+        self.assertIn("YouTube search below 3", before)
+        self.assertIn("LAST30DAYS_YT_SC_MIN_ITEMS=0", before)
+        self.assertIn("spends credits", before)
+        self.assertNotIn("returns no items", before)
+        self.assertNotIn("empty-path Reddit", before)
         self.assertNotIn("when they hit rate limits", before)
         # Free-path comments are shreddit; do not claim SC comment preference.
         self.assertNotIn("prefers ScrapeCreators for Reddit", before)
@@ -202,7 +358,8 @@ class TestOnboardingContract(unittest.TestCase):
         step5 = self._modal_step5()
         self.assertNotIn("public + ScrapeCreators", step5)
         self.assertNotIn("Reddit auto-enrichment", step5)
-        self.assertIn("empty-only", step5)
+        self.assertIn("fewer than 5 items", step5)
+        self.assertNotIn("empty-only", step5)
 
     def test_recommended_tier_writes_comments_by_default(self):
         """Comments are the DEFAULT: the recommended option enables YouTube +
@@ -232,9 +389,40 @@ class TestOnboardingContract(unittest.TestCase):
             self.assertIn("Chrome", slice_text, f"{slice_name} cookie copy omits Chrome")
             self.assertIn("Always Allow", slice_text, f"{slice_name} omits the Keychain cue")
 
-    def test_fda_reframed_as_safari_fallback(self):
-        """Full Disk Access is framed as Safari-only, not the default path."""
+    def test_cookie_consent_explains_future_reads_before_the_answer(self):
+        prompts = (
+            self.modal.split('Question: "Auto setup', 1)[1].split("Options (", 1)[0],
+            self.prose.split("Otherwise ask. Example:", 1)[1].split("**Wait for the answer.**", 1)[0],
+        )
+        for prompt in prompts:
+            with self.subTest(prompt=prompt):
+                self.assertIn("later research runs", prompt)
+                self.assertIn("browser names", prompt)
+                self.assertIn("may prompt again", prompt)
+                self.assertIn("Always Allow", prompt)
+                self.assertIn("BROWSER_CONSENT=false", prompt)
+                self.assertIn("FROM_BROWSER=off", prompt)
+                self.assertIn("On macOS", prompt)
+                self.assertIn("Windows and Linux", prompt)
+                self.assertIn("Windows Firefox", prompt)
+
+    def test_cookie_persistence_contract_matches_each_host_flow(self):
+        for flow in (self.modal, self.prose):
+            with self.subTest(flow=flow[:30]):
+                self.assertIn("complete cookies", flow)
+                self.assertIn("comma-separated", flow)
+                self.assertIn("never saves cookie values", flow)
+                self.assertNotIn("one-time macOS Keychain prompt", flow)
+                self.assertNotIn("only when it is Firefox or Safari", flow)
+                self.assertNotIn("only a Firefox/Safari winner", flow)
+                self.assertNotIn("Chrome never re-", flow)
+
+    def test_browser_permission_remediation_keeps_chromium_first(self):
+        """Browser permission guidance does not change consented scan order."""
         self.assertNotIn("scan your browser (Firefox/Safari)", self.modal)
+        self.assertIn("X cookie access was permission denied", self.modal)
+        self.assertIn("X cookie access was permission denied", self.prose)
+        self.assertIn("AUTH_TOKEN and CT0", self.modal)
 
     def test_welcome_embedded_in_modal(self):
         """The welcome pitch lives INSIDE the setup modal (the only always-visible
@@ -246,7 +434,7 @@ class TestOnboardingContract(unittest.TestCase):
         # The modal flow explicitly does NOT run a separate --welcome command.
         self.assertIn("Do NOT run a separate `--welcome`", self.modal)
         # The non-modal flow still uses the engine welcome command.
-        self.assertIn("last30days.py --welcome", self.prose)
+        self.assertIn('last30days.py" --welcome', self.prose)
 
     def test_stocktwits_surfaced_as_conditional(self):
         """StockTwits is advertised in the engine welcome as a ticker/crypto-gated
@@ -306,14 +494,186 @@ class TestOnboardingContract(unittest.TestCase):
             self.assertIn("Authorized but failed to fetch API key", slice_text, slice_name)
             self.assertIn("already linked", slice_text, slice_name)
 
+    def test_upstream_profile_error_branch_distinct_from_already_linked(self):
+        """A ScrapeCreators /profile 5xx must not be diagnosed as already-linked (#882)."""
+        for slice_name, slice_text in (("modal", self.modal), ("prose", self.prose)):
+            self.assertIn("ScrapeCreators profile failed", slice_text, slice_name)
+            self.assertIn("upstream_error", slice_text, slice_name)
+            self.assertIn("server error", slice_text, slice_name)
+            # Guidance forbids the already-linked misdiagnosis on this path.
+            self.assertIn("do **NOT** say", slice_text, slice_name)
+            self.assertIn("already linked", slice_text, slice_name)
+
     # --- Legacy guarantees retained ---
 
     def test_old_silent_wizard_instruction_removed(self):
-        self.assertNotIn("Follow the wizard's prompts end-to-end", self.text)
+        for document in contract_documents().values():
+            self.assertNotIn("Follow the wizard's prompts end-to-end", document)
 
     def test_consent_is_conversational_contract_documented(self):
-        self.assertIn("Named onboarding contract", self.step0)
+        self.assertIn("You are the conversational driver", self.step0)
+        self.assertIn("consent happens HERE, in chat", self.step0)
+        self.assertIn("gate each subprocess call on the answer", self.step0)
         self.assertIn("non-interactive subprocess", self.step0)
+
+
+    # --- Reddit session offer (U6) ---
+
+    def _gate_script(self):
+        gate = self.text.split("**FIRST-RUN GATE", 1)[1].split("**Onboarding consent", 1)[0]
+        return gate.split("```bash\n", 1)[1].split("```", 1)[0]
+
+    def _run_gate(self, env_lines, host=None):
+        import os
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as home:
+            if env_lines is not None:
+                config = Path(home) / ".config" / "last30days"
+                config.mkdir(parents=True)
+                (config / ".env").write_text("".join(f"{line}\n" for line in env_lines))
+            env = {"HOME": home, "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+            if host:
+                env["LAST30DAYS_HOST"] = host
+            out = subprocess.run(
+                ["bash", "-c", self._gate_script()], env=env, capture_output=True, text=True, check=False,
+            )
+            return out.stdout.strip()
+
+    def test_gate_offers_reddit_session_once_to_returning_users(self):
+        self.assertEqual(self._run_gate(None), "FIRST_RUN_DETECTED")
+        self.assertEqual(self._run_gate(["BROWSER_CONSENT=true"]), "FIRST_RUN_DETECTED")
+        self.assertEqual(self._run_gate(["SETUP_COMPLETE=true"]), "REDDIT_OFFER")
+        # Either answer writes the offered marker, so the offer never repeats.
+        for answer in ("true", "false"):
+            lines = ["SETUP_COMPLETE=true", "REDDIT_SESSION_OFFERED=true", f"REDDIT_BROWSER_CONSENT={answer}"]
+            self.assertEqual(self._run_gate(lines), "1")
+        # Skipping X saved BROWSER_CONSENT=false; that user still gets the Reddit offer once.
+        self.assertEqual(self._run_gate(["SETUP_COMPLETE=true", "BROWSER_CONSENT=false"]), "REDDIT_OFFER")
+        # FROM_BROWSER=off and a Grok Bot host never get the offer.
+        self.assertEqual(self._run_gate(["SETUP_COMPLETE=true", "FROM_BROWSER=off"]), "1")
+        self.assertEqual(self._run_gate(["SETUP_COMPLETE=true"], host="grok-bot"), "1")
+
+    def test_reddit_offer_records_the_answer_once(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / ".env"
+            result = setup_wizard.run_reddit_session_setup({}, env_path, consent=False)
+            self.assertEqual(result["status"], "declined")
+            text = env_path.read_text()
+            self.assertIn("REDDIT_SESSION_OFFERED=true", text)
+            self.assertIn("REDDIT_BROWSER_CONSENT=false", text)
+
+    def test_reddit_question_is_its_own_consent_with_the_account_risk(self):
+        offer = reference_text("reddit-session")
+        question = offer.split("Question text (reproduce it verbatim):", 1)[1].split("\n- Modal hosts", 1)[0]
+        self.assertIn("Separate from any X access", question)
+        self.assertIn("reddit.com login cookie", question)
+        self.assertIn("acts as your own Reddit account", question)
+        self.assertIn("may breach Reddit's terms", question)
+        self.assertIn("REDDIT_BROWSER_CONSENT=false", question)
+        self.assertIn("never the cookie value", question)
+        self.assertIn("X consent never implies it", offer)
+        self.assertIn("A skip, an unrelated reply or no answer is a no", offer)
+        self.assertIn("setup --reddit-session", offer)
+        self.assertIn("setup --no-reddit-session", offer)
+        self.assertIn("never ask this question", offer.split("\n\n", 2)[1])
+        self.assertIn("REDDIT_SESSION_OFFERED=true", offer)
+
+    def test_reddit_offer_comes_after_the_x_answer_in_both_flows(self):
+        hook = "take the root Reddit session offer route"
+        modal_yes = self.modal.index('"Yes - X cookies + all CLIs"')
+        modal_reddit = self.modal.index(hook, modal_yes)
+        self.assertLess(modal_reddit, self.modal.index('"Skip X - just the CLIs"'))
+        self.assertLess(modal_reddit, self.modal.index("**Step 4"))
+        prose_yes = self.prose.index("On **yes** → run")
+        prose_reddit = self.prose.index(hook, prose_yes)
+        self.assertLess(prose_reddit, self.prose.index("On **no** → run"))
+        self.assertIn("as its own step", self.prose)
+        self.assertIn("separate yes/no", self.prose)
+        # Never folded into the X question itself.
+        x_question = self.prose.split("Otherwise ask. Example:", 1)[1].split("**Wait for the answer.**", 1)[0]
+        self.assertNotIn("reddit", x_question.lower())
+
+    def test_grok_bot_flow_never_offers_the_reddit_session(self):
+        self.assertNotIn("cookie", self.grok.lower())
+        self.assertNotIn("reddit-session", self.grok)
+        self.assertNotIn("Reddit session offer", self.grok)
+
+
+@pytest.mark.parametrize(
+    ("global_settings", "project_settings", "process_settings", "expected"),
+    [
+        pytest.param("BROWSER_CONSENT=false", "", {}, "not-granted", id="custom-global-refusal"),
+        pytest.param("BROWSER_CONSENT=YES", "", {}, "granted", id="prior-affirmative"),
+        pytest.param("", "", {}, "not-granted", id="no-recorded-consent"),
+        pytest.param(
+            "BROWSER_CONSENT=true\nLAST30DAYS_TRUST_PROJECT_CONFIG=1",
+            "BROWSER_CONSENT=false",
+            {},
+            "not-granted",
+            id="trusted-project-refusal",
+        ),
+        pytest.param(
+            "BROWSER_CONSENT=true",
+            "BROWSER_CONSENT=false\nLAST30DAYS_TRUST_PROJECT_CONFIG=1",
+            {},
+            "granted",
+            id="untrusted-project-refusal-is-ignored",
+        ),
+        pytest.param(
+            "BROWSER_CONSENT=true",
+            "",
+            {"BROWSER_CONSENT": "false"},
+            "not-granted",
+            id="process-refusal",
+        ),
+        pytest.param(
+            "BROWSER_CONSENT=true",
+            "",
+            {"FROM_BROWSER": "off"},
+            "not-granted",
+            id="browser-access-veto",
+        ),
+        pytest.param(
+            "BROWSER_CONSENT=true",
+            "",
+            {"BROWSER_CONSENT": "${user_config.consent}"},
+            "granted",
+            id="placeholder-falls-back",
+        ),
+    ],
+)
+def test_resolve_browser_consent_reads_only_configuration(
+    monkeypatch, tmp_path, capsys, global_settings, project_settings, process_settings, expected,
+):
+    default_config = Path.home() / ".config" / "last30days" / ".env"
+    default_config.write_text("BROWSER_CONSENT=true\n", encoding="utf-8")
+    config_dir = tmp_path / "active"
+    config_dir.mkdir()
+    global_file = config_dir / ".env"
+    global_file.write_text(global_settings, encoding="utf-8")
+    global_file.chmod(0o600)
+    monkeypatch.setenv("LAST30DAYS_CONFIG_DIR", str(config_dir))
+    monkeypatch.setattr(env, "CONFIG_FILE", global_file)
+    project_dir = tmp_path / "project" / ".claude"
+    project_dir.mkdir(parents=True)
+    project_file = project_dir / "last30days.env"
+    project_file.write_text(project_settings, encoding="utf-8")
+    project_file.chmod(0o600)
+    monkeypatch.chdir(project_dir.parent)
+    for name, value in process_settings.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(env, "get_config", lambda **_: pytest.fail("loaded provider credentials"))
+
+    parser = last30days.build_parser()
+    args, extra = parser.parse_known_args(["--resolve-browser-consent"])
+    assert last30days._main(parser, args, extra) == 0
+    assert capsys.readouterr().out == f"{expected}\n"
+    assert global_file.read_text(encoding="utf-8") == global_settings
+    assert project_file.read_text(encoding="utf-8") == project_settings
 
 
 if __name__ == "__main__":
